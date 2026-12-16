@@ -51,13 +51,28 @@ OpenWrt (25.x and later, apk package manager) packages depend on the device's pa
 
 ```bash
 just apk-arches                # list the supported OpenWrt archs and their Rust target
-just apk aarch64_cortex-a53    # e.g. Banana Pi R3 → dist/frust-<version>-r1_aarch64_cortex-a53.apk
+just apk aarch64_cortex-a53    # e.g. Banana Pi R3, GLiNet MT-6000 → dist/frust-<version>-r1_aarch64_cortex-a53.apk
 ```
 
-On the router, `cat /etc/apk/arch` gives its arch. Copy the package there, then install it (it is not signed):
+On the router, `cat /etc/apk/arch` gives its arch.
+
+Release packages are signed. Trust their key once, then install the package copied to the router:
 
 ```bash
-apk add --allow-untrusted /tmp/frust-*.apk
+wget -O /etc/apk/keys/frust.pem https://github.com/slundi/frust/releases/latest/download/frust-apk-key.pub.pem
+apk add /tmp/frust-*.apk
+```
+
+A package built locally without a signing key is unsigned: install it with `apk add --allow-untrusted`
+(add `--force-non-repository` if apk says the package "would be lost on next reboot").
+
+To sign your own builds, create a key pair once and point `APK_SIGN_KEY` at the private key (keep it out of the
+repository). `just apk` then also writes the public key to `dist/frust-apk-key.pub.pem`:
+
+```bash
+just apk-keygen ~/.config/apk-keys/frust.pem
+export APK_SIGN_KEY=~/.config/apk-keys/frust.pem
+just apk aarch64_cortex-a53
 ```
 
 ## Configuration

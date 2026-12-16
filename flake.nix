@@ -175,6 +175,7 @@
             cargo-deb # .deb packages
             apk-tools # OpenWrt .apk packages (`apk mkpkg`, apk v3)
             fakeroot # root:root file owners in the .apk
+            openssl # .apk signing keys (`just apk-keygen`)
             zip # Windows archives
             xh # Codeberg API + fetching release assets
             jq # Parses API responses

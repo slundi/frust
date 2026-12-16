@@ -12,6 +12,14 @@ release_shell := if env("IN_NIX_RELEASE_SHELL", "") == "1" { "" } else { "nix de
 # `--bin a --bin b` for every shipped binary
 bin_flags := prepend("--bin ", binaries)
 
+# Private key signing the OpenWrt .apk packages ("" = unsigned). Never commit it:
+# create it once with `just apk-keygen`, then `export APK_SIGN_KEY=/path/key.pem`.
+apk_sign_key := env("APK_SIGN_KEY", "")
+
+# Public key matching `apk_sign_key`, written next to the packages: on the
+# router, put it in /etc/apk/keys/ to install them without --allow-untrusted.
+apk_public_key := "dist/" + apk_package + "-apk-key.pub.pem"
+
 # Tag HEAD and push the branch + tag to every release remote, without building.
 # --atomic: the branch and the tag land together on each remote, so a tag never
 # points at a commit the remote branch doesn't have.
@@ -42,12 +50,20 @@ deb TARGET="x86_64-unknown-linux-musl":
     {{release_shell}} just _deb {{TARGET}}
 
 # OpenWrt (25.x+) uses apk v3 packages. Each OpenWrt package arch maps to a
-# Rust musl target (see `just apk-arches`); the package is unsigned, so install
-# it with `apk add --allow-untrusted ./<file>.apk`.
+# Rust musl target (see `just apk-arches`). The package is signed with
+# APK_SIGN_KEY when it is set; otherwise install it with
+# `apk add --allow-untrusted ./<file>.apk`.
 # Usage: just apk aarch64_cortex-a53
 [doc("Build static MUSL binaries and package `apk_package` as an OpenWrt .apk in dist/")]
 apk ARCH:
     {{release_shell}} just _apk {{ARCH}}
+
+# ECDSA P-256, the key type OpenWrt signs its own packages with. Keep the
+# private key out of the repository (e.g. ~/.config/apk-keys/frust.pem).
+# Usage: just apk-keygen ~/.config/apk-keys/frust.pem
+[doc("Create the key pair signing the OpenWrt .apk packages (private KEY + KEY.pub)")]
+apk-keygen KEY:
+    {{release_shell}} just _apk-keygen {{KEY}}
 
 [doc("List the OpenWrt package archs `just apk` accepts (* = shipped in releases)")]
 apk-arches:
@@ -231,6 +247,11 @@ _apk ARCH:
         echo "error: unknown OpenWrt arch '$arch' — see \`just apk-arches\`" >&2
         exit 1
     fi
+    key="{{apk_sign_key}}"
+    if [[ -n "$key" && ! -f "$key" ]]; then
+        echo "error: APK_SIGN_KEY=$key does not exist — create it with \`just apk-keygen $key\`" >&2
+        exit 1
+    fi
     meta="$(cargo metadata --no-deps --format-version 1 | jq -c '[.packages[] | select(any(.targets[]; .kind[0] == "bin" and .name == "{{binary_name}}"))][0]')"
     field() { jq -r "$1 // empty" <<<"$meta"; }
     version="$(field .version)"
@@ -250,8 +271,15 @@ _apk ARCH:
         install -m755 "target/$target/release/$bin" "$root/usr/bin/$bin"
     done
     out="dist/{{apk_package}}-${version}_${arch}.apk"
+    sign=()
+    if [[ -n "$key" ]]; then
+        sign=(--sign-key "$key")
+        openssl pkey -in "$key" -pubout -out "{{apk_public_key}}"
+    else
+        echo "warning: APK_SIGN_KEY is not set: $out is unsigned (needs apk add --allow-untrusted)" >&2
+    fi
     # mkpkg records owner names: fakeroot makes them root:root, not the builder's.
-    fakeroot -- apk mkpkg \
+    fakeroot -- apk mkpkg "${sign[@]}" \
         --info "name:{{apk_package}}" \
         --info "version:$version" \
         --info "arch:$arch" \
@@ -262,7 +290,19 @@ _apk ARCH:
         --info "origin:{{apk_package}}" \
         --files "$root" \
         --output "$out"
-    echo "  packaged $out"
+    echo "  packaged $out${key:+ (signed, public key: {{apk_public_key}})}"
+
+_apk-keygen KEY:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    key="{{KEY}}"
+    if [[ -e "$key" ]]; then echo "error: $key already exists" >&2; exit 1; fi
+    mkdir -p "$(dirname "$key")"
+    (umask 077 && openssl ecparam -name prime256v1 -genkey -noout -out "$key")
+    openssl pkey -in "$key" -pubout -out "$key.pub"
+    echo "private key: $key (keep it secret, out of the repository)"
+    echo "public key:  $key.pub"
+    echo "Sign the packages with: export APK_SIGN_KEY=$(realpath "$key")"
 
 _package-all VERSION:
     #!/usr/bin/env bash
@@ -270,7 +310,7 @@ _package-all VERSION:
     # dist/*.deb and dist/*.apk are cleared so that, afterwards, every package
     # in dist/ belongs to this release (workspace packages may carry different
     # versions).
-    rm -f dist/{{release_name}}-{{VERSION}}-* dist/*.deb dist/*.apk
+    rm -f dist/{{release_name}}-{{VERSION}}-* dist/*.deb dist/*.apk {{apk_public_key}}
     for target in {{release_targets}}; do
         just _package {{VERSION}} "$target"
     done
@@ -289,19 +329,20 @@ _package-all VERSION:
     echo "Artifacts:"
     just _assets {{VERSION}}
 
-# List the release assets for VERSION in dist/ (archives, .debs, .apks, SHA256SUMS)
+# List the release assets for VERSION in dist/ (archives, .debs, .apks and
+# their public key, SHA256SUMS)
 _assets VERSION:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    printf '%s\n' dist/{{release_name}}-{{VERSION}}-* dist/*.deb dist/*.apk
+    printf '%s\n' dist/{{release_name}}-{{VERSION}}-* dist/*.deb dist/*.apk {{apk_public_key}}*
 
 _release-preflight VERSION:
     #!/usr/bin/env bash
     set -euo pipefail
     tools=(cargo-zigbuild zig cargo-deb gh jq xh zip git-cliff readelf)
     if [[ -n "{{docker_image}}" ]]; then tools+=(podman); fi
-    if [[ -n "{{apk_package}}" ]]; then tools+=(apk fakeroot); fi
+    if [[ -n "{{apk_package}}" ]]; then tools+=(apk fakeroot openssl); fi
     for tool in "${tools[@]}"; do
         if ! command -v "$tool" >/dev/null; then
             echo "error: $tool not found — run inside \`nix develop .#release\`" >&2
@@ -317,6 +358,11 @@ _release-preflight VERSION:
     done
     if [[ -n "{{docker_image}}" ]] && ! podman login --get-login docker.io >/dev/null 2>&1; then
         echo "error: podman is not logged in to Docker Hub — run \`podman login docker.io\`" >&2
+        exit 1
+    fi
+    if [[ -n "{{apk_package}}" && ! -f "{{apk_sign_key}}" ]]; then
+        echo "error: APK_SIGN_KEY must point to the private key signing the OpenWrt packages" >&2
+        echo "  Create one once with \`just apk-keygen ~/.config/apk-keys/{{apk_package}}.pem\`" >&2
         exit 1
     fi
     if [[ -z "${CODEBERG_TOKEN:-}" ]]; then
