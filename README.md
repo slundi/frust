@@ -39,13 +39,26 @@ It can be useful to have Frust on router or NAS (e.g. Linksys WRT1200ACS, Banana
 may be always on.
 
 ```bash
-rustup target add armv7-unknown-linux-musleabihf
-# requires arm-linux-musleabihf-gcc in PATH, or use the `cross` tool:
-cargo install cross
-cross build --release --target armv7-unknown-linux-musleabihf
+# cargo-zigbuild + zig, provided by the Nix release shell (`nix develop .#release`)
+just build-release-cross armv7-unknown-linux-musleabihf
 ```
 
 The resulting binary at `target/armv7-unknown-linux-musleabihf/release/frust` is statically linked and has no runtime dependencies.
+
+### OpenWrt package
+
+OpenWrt (25.x and later, apk package manager) packages depend on the device's package arch:
+
+```bash
+just apk-arches                # list the supported OpenWrt archs and their Rust target
+just apk aarch64_cortex-a53    # e.g. Banana Pi R3 → dist/frust-<version>-r1_aarch64_cortex-a53.apk
+```
+
+On the router, `cat /etc/apk/arch` gives its arch. Copy the package there, then install it (it is not signed):
+
+```bash
+apk add --allow-untrusted /tmp/frust-*.apk
+```
 
 ## Configuration
 

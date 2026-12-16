@@ -36,16 +36,39 @@
           # vscode-extensions.nefrob.vscode-just-syntax
         ];
 
-        # Define the rust toolchain from your toml
+        # Define the rust toolchain from your toml (host target only)
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
-        # musl cross toolchain for fully static amd64 builds (`just deb`).
-        # `cross` can't drive the Nix-provided rustc, so we build musl natively:
-        # rustc gets the musl std (added in rust-toolchain.toml) and the `cc`/`zstd`
-        # crates compile their C against this musl gcc instead of the host glibc.
-        muslCc = pkgs.pkgsCross.musl64.stdenv.cc;
-        muslCcBin = "${muslCc}/bin/${muslCc.targetPrefix}cc";
-        muslArBin = "${muslCc.bintools.bintools}/bin/${muslCc.targetPrefix}ar";
+        # Release toolchain: same version and components, plus the std of every
+        # target `just package-all` cross-builds (keep in sync with
+        # `release_targets` in the justfile, and with the Rust targets of
+        # `just apk-arches`). Only the release shell uses it, so day-to-day
+        # development and CI don't download them.
+        releaseToolchain = rustToolchain.override {
+          targets = [
+            "x86_64-unknown-linux-musl"
+            "aarch64-unknown-linux-musl"
+            "i686-unknown-linux-musl"
+            "armv7-unknown-linux-musleabihf"
+            "arm-unknown-linux-musleabihf"
+            "x86_64-pc-windows-gnu"
+            # OpenWrt-only targets (`just apk ARCH`)
+            "i586-unknown-linux-musl"
+            "armv7-unknown-linux-musleabi"
+            "riscv64gc-unknown-linux-musl"
+            "loongarch64-unknown-linux-musl"
+          ];
+        };
+
+        # cargo-zigbuild writes glibc's arm-features.h into zig's lib dir before
+        # any arm build (ziglang/zig#3287), which fails on the read-only Nix
+        # store. Point zig (ZIG_LIB_DIR) at a symlinked lib dir that has it.
+        zigLibDir = pkgs.runCommand "zig-lib-arm-features" { } ''
+          cp -rs ${pkgs.zig}/lib/zig $out
+          chmod -R u+w $out
+          install -m644 ${pkgs.cargo-zigbuild.src}/src/linux/arm-features.h \
+            $out/libc/glibc/sysdeps/arm/arm-features.h
+        '';
 
         # Read project metadata from Cargo.toml for reuse below
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
@@ -77,13 +100,6 @@
         };
 
         devShells.default = pkgs.mkShell {
-          # Point cargo/cc at the musl cross toolchain for `--target
-          # x86_64-unknown-linux-musl` (used by `just deb`). Underscored target
-          # names are what the `cc` crate and cargo expect.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCcBin;
-          CC_x86_64_unknown_linux_musl = muslCcBin;
-          AR_x86_64_unknown_linux_musl = muslArBin;
-
           # Faster linker for native glibc builds. Set here rather than in
           # .cargo/config.toml so environments without mold (CI) still link.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
@@ -92,20 +108,17 @@
             rustToolchain
             cargo-dist
             cargo-nextest
-            cargo-cross
             cargo-machete
             cargo-audit
             cargo-deny
             cargo-outdated # Reports dependencies with newer releases available
             cargo-llvm-cov # Coverage instrumentation via LLVM
-            grcov # Coverage report formatter (lcov, html, cobertura)
-            jaq # JSON processor (used by coverage-check)
             prek # pre-commit
             gitleaks # The compiled secret scanner or trufflehog or ripgrep
             just # Command runner
             bacon # Background checker (cargo check/clippy/test on save)
             git-cliff # Changelog generator from conventional commits
-            mold # Fast linker (referenced in .cargo/config.toml)
+            mold # Fast linker (enabled via CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS)
             nil # Nix language server (referenced in .vscode/settings.json)
           ];
 
@@ -147,6 +160,38 @@
             fi
           '';
         };
+
+        # Release shell (`nix develop .#release`): the default shell with the
+        # cross targets added to the toolchain, plus the release tools. The
+        # release recipes (release.just) enter it on their own.
+        devShells.release = self.devShells.${system}.default.overrideAttrs (old: {
+          buildInputs = [
+            releaseToolchain
+          ]
+          ++ builtins.filter (input: input != rustToolchain) old.buildInputs
+          ++ (with pkgs; [
+            cargo-zigbuild # Cross-compiling: zig is the C compiler + linker for every target
+            zig
+            cargo-deb # .deb packages
+            apk-tools # OpenWrt .apk packages (`apk mkpkg`, apk v3)
+            fakeroot # root:root file owners in the .apk
+            zip # Windows archives
+            xh # Codeberg API + fetching release assets
+            jq # Parses API responses
+            github-cli # GitHub releases
+            # Daemonless image builds (`just docker-smoke`, `just docker-publish`).
+            # Needs `virtualisation.containers.enable = true;` in the NixOS config
+            # for /etc/containers (policy.json, registries.conf).
+            podman
+          ]);
+          # Lets `cargo zigbuild` target arm/armv7 (see zigLibDir above).
+          ZIG_LIB_DIR = "${zigLibDir}";
+          # Tells release.just it is already inside this shell.
+          IN_NIX_RELEASE_SHELL = "1";
+          shellHook = ''
+            echo "Rust Release Shell Loaded (cross targets, zig, cargo-deb, gh, podman)"
+          '';
+        });
       }
     )
     // {

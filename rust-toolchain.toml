@@ -10,6 +10,9 @@ components = [
 ]
 # Add targets here only if your project actually needs them.
 # Uncomment wasm32 for WebAssembly targets, or add others as needed.
+# Host target only: every target listed here is downloaded by every developer
+# and CI job. Release cross targets live in `releaseToolchain` (flake.nix) and
+# are only fetched by the release shell (`nix develop .#release`).
 targets = [
   "x86_64-unknown-linux-gnu",
   # "wasm32-unknown-unknown",

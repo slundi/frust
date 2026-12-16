@@ -1,105 +1,25 @@
-# Release workflow — triggered by pushing a `v*` tag.
-# Builds cross-compiled binaries and creates a Forgejo/GitHub release.
+# Release (macOS) — run by hand on the GitHub mirror after `just release`.
 #
-# Usage:
-#   just tag v1.0.0        # creates the tag and pushes it, triggering this workflow
+# `just release vX.Y.Z` cross-builds every Linux/Windows target locally and
+# creates the Codeberg + GitHub releases. Darwin can't be cross-built from
+# Linux, so this workflow builds the two macOS targets on a macOS runner and
+# adds them (and their checksums) to the existing GitHub release.
 #
-# Add a CODEBERG_TOKEN secret (or use the automatic GITHUB_TOKEN/FORGEJO_TOKEN)
-# in your repository settings → Actions → Secrets.
-
-name: Release
-
+# Usage: GitHub → Actions → Release (macOS) → Run workflow → tag: vX.Y.Z
+name: Release (macOS)
 on:
-  push:
-    tags:
-      - "v*"
-
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v1.2.3)"
+        required: true
 env:
   CARGO_TERM_COLOR: always
-  BINARY_NAME: frust
-
+  # Same as `release_name` and `binaries` in the justfile
+  RELEASE_NAME: frust
+  BINARIES: frust
+  TAG: ${{ inputs.tag }}
 jobs:
-  build-linux:
-    name: Linux ${{ matrix.target }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            use_cross: false
-          - target: aarch64-unknown-linux-gnu
-            use_cross: true
-          - target: armv7-unknown-linux-gnueabihf
-            use_cross: true
-          - target: i686-unknown-linux-gnu
-            use_cross: true
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ matrix.target }}-
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.use_cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
-      - name: Build (cross)
-        if: matrix.use_cross
-        run: cross build --release --target ${{ matrix.target }}
-
-      - name: Build (native)
-        if: "!matrix.use_cross"
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czvf ../../../${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz ${{ env.BINARY_NAME }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
-          path: ${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz
-
-  build-windows:
-    name: Windows x86_64
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-${{ hashFiles('**/Cargo.lock') }}
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - run: cargo build --release
-
-      - name: Package
-        shell: pwsh
-        run: Compress-Archive -Path target/release/${{ env.BINARY_NAME }}.exe -DestinationPath ${{ env.BINARY_NAME }}-x86_64-pc-windows-msvc.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.BINARY_NAME }}-x86_64-pc-windows-msvc
-          path: ${{ env.BINARY_NAME }}-x86_64-pc-windows-msvc.zip
-
   build-macos:
     name: macOS ${{ matrix.target }}
     runs-on: macos-latest
@@ -109,58 +29,51 @@ jobs:
         target:
           - x86_64-apple-darwin
           - aarch64-apple-darwin
-
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - run: cargo build --release --target ${{ matrix.target }}
-
+          ref: ${{ inputs.tag }}
+      # rustup installs the toolchain pinned in rust-toolchain.toml; add the
+      # target to that toolchain (not to `stable`).
+      - name: Install target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        run: |
+          bin_flags=()
+          for bin in $BINARIES; do bin_flags+=(--bin "$bin"); done
+          cargo build --release --workspace "${bin_flags[@]}" --target ${{ matrix.target }}
+      # Same layout as `just package`: <name>-<tag>-<target>/ with docs inside
       - name: Package
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czvf ../../../${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz ${{ env.BINARY_NAME }}
-
+          shopt -s nullglob
+          name="${RELEASE_NAME}-${TAG}-${{ matrix.target }}"
+          mkdir "$name"
+          for doc in README* LICEN[CS]E* COPYING* CHANGELOG*; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$name/"; fi
+          done
+          for bin in $BINARIES; do cp "target/${{ matrix.target }}/release/$bin" "$name/"; done
+          tar czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
-          path: ${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz
-
-  release:
-    name: Create Release
-    needs: [build-linux, build-windows, build-macos]
+          name: ${{ matrix.target }}
+          path: ${{ env.RELEASE_NAME }}-${{ inputs.tag }}-${{ matrix.target }}.tar.gz
+  upload:
+    name: Upload to release
+    needs: build-macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: Collect release files
+          merge-multiple: true
+      # Append the macOS archives to the SHA256SUMS created by `just release`
+      - name: Upload archives and updated checksums
         run: |
-          mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec mv {} release/ \;
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: release/*
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          sums="${RELEASE_NAME}-${TAG}-SHA256SUMS"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$sums"
+          (cd artifacts && sha256sum *.tar.gz) >> "$sums"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber artifacts/*.tar.gz "$sums"
