@@ -8,7 +8,7 @@ use crate::{
     utils::article_id,
 };
 
-use super::{content::apply_content_mode, safe_http::SafeClient};
+use super::{content::apply_content_mode, convert::entry_timestamp, safe_http::SafeClient};
 
 /// Returns `true` when the article is older than the retention window.
 /// A retention of `0` means "keep forever".
@@ -76,9 +76,8 @@ pub(super) async fn apply_filters_and_retention(
     // 2. Retention and filter pass
     fetched_feed.entries.retain(|entry| {
         // A. Retention check
-        let entry_date = entry
-            .updated
-            .or(entry.published)
+        let entry_date = entry_timestamp(entry)
+            .and_then(|secs| DateTime::from_timestamp(secs, 0))
             .unwrap_or(*START_TIME.get().unwrap());
         if is_article_expired(entry_date, feed_config.retention) {
             return false;

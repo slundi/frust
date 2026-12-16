@@ -3,6 +3,16 @@ use crate::{
     utils::article_id,
 };
 
+/// Unix timestamp (seconds) of the entry: `updated`, falling back to
+/// `published`. `None` when the feed provides neither.
+pub(super) fn entry_timestamp(entry: &feed_rs::model::Entry) -> Option<i64> {
+    entry
+        .updated
+        .as_ref()
+        .or(entry.published.as_ref())
+        .map(|date| date.timestamp().as_second())
+}
+
 /// Convert a `feed_rs` entry into our internal [`Article`].
 ///
 /// * `feed_id`  — XXH3 hash of the parent feed.
@@ -36,11 +46,7 @@ pub(super) fn entry_to_article(
 
     let summary = entry.summary.as_ref().map(|s| s.content.clone());
 
-    let timestamp = entry
-        .updated
-        .or(entry.published)
-        .map(|dt| dt.timestamp())
-        .unwrap_or(now_ts);
+    let timestamp = entry_timestamp(entry).unwrap_or(now_ts);
 
     let enclosures: Vec<Enclosure> = entry
         .media
@@ -161,6 +167,25 @@ mod tests {
             .remove(0);
         let article = entry_to_article(&entry, 1, 1_800_000_000);
         assert_eq!(article.timestamp, 1_705_276_800);
+    }
+
+    #[test]
+    fn test_entry_timestamp_prefers_updated_over_published() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+                <title>T</title><id>urn:feed</id><updated>2024-01-16T00:00:00Z</updated>
+                <entry>
+                    <id>urn:entry</id><title>E</title>
+                    <published>2024-01-15T00:00:00Z</published>
+                    <updated>2024-01-16T00:00:00+02:00</updated>
+                </entry>
+            </feed>"#;
+        let entry = feed_rs::parser::parse(xml.as_bytes())
+            .unwrap()
+            .entries
+            .remove(0);
+        // 2024-01-16T00:00:00+02:00 == 2024-01-15T22:00:00Z
+        assert_eq!(entry_timestamp(&entry), Some(1_705_356_000));
     }
 
     #[test]
