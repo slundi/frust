@@ -21,6 +21,9 @@ Most self-hosted feed readers run as a persistent web service requiring a port, 
   | `.md` | Markdown with YAML frontmatter |
   | `.epub` | EPUB 3.0 (grouped long-read book) |
 
+- **Split exports** — Markdown and JSON groups can be written as one file per article (`strategy: individual`) or per
+  day (`strategy: daily`) instead of a single file, e.g. for an Obsidian vault
+
 - **Lightweight** — written in Rust; pure-Rust dependencies (no OpenSSL, no zlib); runs on ARM MUSL
 - **Stateless** — designed to run via `cron`, not as a background daemon
 - **Privacy** — no telemetry; runs as a non-root user; source on [Codeberg](https://codeberg.org/slundi/frust) and [GitHub](https://github.com/slundi/frust)
@@ -107,6 +110,12 @@ groups:
         content_mode: force   # default, no, brief, force or links_only
         selector: "article"   # CSS selector of the article body (force)
         filters: [no-ads]
+  - title: Notes
+    output: notes.md          # with a split strategy: the notes/ directory
+    strategy: daily           # monolithic (default), individual or daily (.md/.json only)
+    feeds:
+      - title: "Example Journal"
+        url: https://example.org/atom.xml
 ```
 
 See [`my-config.yaml`](my-config.yaml) for a full example with all options.

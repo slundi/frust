@@ -5,7 +5,7 @@ use saphyr::{LoadableYamlNode, Mapping, Yaml};
 use slug::slugify;
 use twox_hash::XxHash3_64;
 
-use crate::model::{App, ContentMode, Feed, Filter, Group};
+use crate::model::{App, ContentMode, ExportStrategy, Feed, Filter, Group};
 
 const APP_KEYS: &[&str] = &[
     "output",
@@ -37,6 +37,7 @@ const GROUP_KEYS: &[&str] = &[
     "title",
     "slug",
     "output",
+    "strategy",
     "retention",
     "media",
     "media_max_size",
@@ -353,6 +354,7 @@ impl App {
                 let group_output =
                     optional_string_field(m, "output").unwrap_or_else(|| format!("{slug}.atom"));
                 let group_path = format!("group '{slug}'");
+                let strategy = load_strategy(m, &group_output, &group_path);
 
                 let mut group_obj = Group {
                     title: title.unwrap_or_else(|| slug.clone()),
@@ -366,6 +368,7 @@ impl App {
                         .unwrap_or(self.media_max_size),
                     slug,
                     output: group_output,
+                    strategy,
                     // Group enrichment templates: concatenate app-level + group's own value
                     enrichment_prepend: concat_enrichment(
                         self.enrichment_prepend.as_deref(),
@@ -416,6 +419,31 @@ impl App {
             }
         }
     }
+}
+
+/// Read a group's `strategy` (default `monolithic`). Splitting into several
+/// files only exists for the Markdown and JSON exporters: RSS, Atom and EPUB
+/// are single documents, so any other output extension is a config error.
+fn load_strategy(map: &Mapping<'_>, output: &str, yaml_path: &str) -> ExportStrategy {
+    let Some(value) = optional_string_field(map, "strategy") else {
+        return ExportStrategy::default();
+    };
+    let strategy = value
+        .parse::<ExportStrategy>()
+        .unwrap_or_else(|e| panic!("Invalid data in config file: {yaml_path}.strategy: {e}"));
+    if !strategy.is_single_file() {
+        let extension = std::path::Path::new(output)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        if !ExportStrategy::SPLITTABLE_EXTENSIONS.contains(&extension) {
+            panic!(
+                "Invalid data in config file: {yaml_path}.strategy: '{value}' needs a .md \
+                 or .json output, got '{output}'"
+            );
+        }
+    }
+    strategy
 }
 
 /// Feed URLs listed in more than one group, with the slugs of those groups,
@@ -1217,6 +1245,61 @@ groups:
     fn test_group_output_is_kept_when_set() {
         let app = app_from_yaml("groups:\n- slug: tech\n  output: news/tech.rss\n");
         assert_eq!(app.groups.values().next().unwrap().output, "news/tech.rss");
+    }
+
+    fn group_strategy(output: &str, strategy: &str) -> ExportStrategy {
+        let app = app_from_yaml(&format!(
+            "groups:\n- slug: g\n  output: {output}\n  strategy: {strategy}\n"
+        ));
+        app.groups.values().next().unwrap().strategy
+    }
+
+    #[test]
+    fn test_group_strategy_defaults_to_monolithic() {
+        let app = app_from_yaml("groups:\n- slug: tech\n  output: tech.md\n");
+        assert_eq!(
+            app.groups.values().next().unwrap().strategy,
+            ExportStrategy::Monolithic
+        );
+    }
+
+    #[test]
+    fn test_group_strategy_is_loaded() {
+        assert_eq!(
+            group_strategy("tech.md", "monolithic"),
+            ExportStrategy::Monolithic
+        );
+        assert_eq!(
+            group_strategy("tech.md", "individual"),
+            ExportStrategy::Individual
+        );
+        assert_eq!(group_strategy("tech.json", "daily"), ExportStrategy::Daily);
+    }
+
+    #[test]
+    fn test_group_monolithic_strategy_accepts_any_output() {
+        assert_eq!(
+            group_strategy("tech.atom", "monolithic"),
+            ExportStrategy::Monolithic
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "group 'g'.strategy: unknown strategy 'weekly'")]
+    fn test_group_strategy_typo_is_reported() {
+        group_strategy("tech.md", "weekly");
+    }
+
+    #[test]
+    #[should_panic(expected = "'daily' needs a .md or .json output, got 'tech.atom'")]
+    fn test_group_split_strategy_rejects_single_document_format() {
+        group_strategy("tech.atom", "daily");
+    }
+
+    #[test]
+    #[should_panic(expected = "'individual' needs a .md or .json output, got 'tech'")]
+    fn test_group_split_strategy_rejects_output_without_extension() {
+        group_strategy("tech", "individual");
     }
 
     #[test]

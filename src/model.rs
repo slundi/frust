@@ -80,6 +80,9 @@ pub(crate) struct Group {
     pub(crate) filters: Vec<u64>,
     /// Set this output file path if you want to aggregate the feeds in the group
     pub(crate) output: String,
+    /// How the group's articles are split into files. For `Individual` and
+    /// `Daily`, `output` without its extension is the destination directory.
+    pub(crate) strategy: ExportStrategy,
     /// Article retention in days
     pub(crate) retention: u16,
     /// Download media assets (images, audio, video) to `media/<xxh3>.<ext>`
@@ -230,14 +233,42 @@ pub(crate) struct FeedState {
     pub(crate) last_http_status: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
+/// `strategy` of a group, written in snake_case in the config file.
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
 pub(crate) enum ExportStrategy {
     /// One file containing all articles of the group (Ideal for EPUB/RSS)
+    #[default]
     Monolithic,
     /// One file per article (Ideal for Markdown/Knowledge bases)
     Individual,
     /// One file per day (Good compromise for Journaling)
     Daily,
+}
+
+impl ExportStrategy {
+    /// Output extensions whose exporter can split a group into several files.
+    pub(crate) const SPLITTABLE_EXTENSIONS: &[&str] = &["md", "json"];
+
+    /// Whether the group is written as a single file (`true`) or as a
+    /// directory of files (`false`).
+    pub(crate) fn is_single_file(self) -> bool {
+        self == Self::Monolithic
+    }
+}
+
+impl std::str::FromStr for ExportStrategy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "monolithic" => Ok(Self::Monolithic),
+            "individual" => Ok(Self::Individual),
+            "daily" => Ok(Self::Daily),
+            other => Err(format!(
+                "unknown strategy '{other}', expected one of: monolithic, individual, daily"
+            )),
+        }
+    }
 }
 
 /// Feed-level enrichment context carried to exporters at runtime (not stored).
@@ -252,4 +283,30 @@ pub(crate) struct Enrichment {
     pub(crate) prepend: Option<String>,
     /// Template injected after the article body.
     pub(crate) append: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExportStrategy;
+
+    #[test]
+    fn test_export_strategy_parses_config_values() {
+        assert_eq!("monolithic".parse(), Ok(ExportStrategy::Monolithic));
+        assert_eq!("individual".parse(), Ok(ExportStrategy::Individual));
+        assert_eq!("daily".parse(), Ok(ExportStrategy::Daily));
+    }
+
+    #[test]
+    fn test_export_strategy_rejects_unknown_value() {
+        let error = "weekly".parse::<ExportStrategy>().unwrap_err();
+        assert!(error.contains("unknown strategy 'weekly'"), "{error}");
+    }
+
+    #[test]
+    fn test_export_strategy_defaults_to_monolithic() {
+        assert_eq!(ExportStrategy::default(), ExportStrategy::Monolithic);
+        assert!(ExportStrategy::Monolithic.is_single_file());
+        assert!(!ExportStrategy::Individual.is_single_file());
+        assert!(!ExportStrategy::Daily.is_single_file());
+    }
 }

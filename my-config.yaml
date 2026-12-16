@@ -23,6 +23,9 @@ groups:
 - title: Divers
   slug: divers
   output: divers.atom
+  # strategy: monolithic  # OPTIONAL: monolithic (one file, default), individual (one file per article)
+  #                       # or daily (one file per day). individual/daily need a .md or .json output and
+  #                       # write to a directory named after it without extension (notes.md -> notes/)
   filters: []
   # retention: 60       # retention in days
   # media: false        # OPTIONAL: override app-level media setting for this group

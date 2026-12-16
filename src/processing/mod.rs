@@ -415,19 +415,27 @@ fn persist_results(storage: &Storage, results: Vec<FeedResult>) -> Result<usize,
     Ok(new_count)
 }
 
-/// Pick an exporter based on the destination file extension.
-/// Defaults to RSS for unknown or `.xml` extensions.
-fn select_exporter(dest: &Path) -> Box<dyn Exporter> {
-    match dest.extension().and_then(|e| e.to_str()) {
+/// Pick an exporter based on the output file extension.
+/// Defaults to RSS for unknown or `.xml` extensions. `strategy` only applies
+/// to Markdown and JSON, the config loader rejects it for other formats.
+fn select_exporter(output: &Path, strategy: ExportStrategy) -> Box<dyn Exporter> {
+    match output.extension().and_then(|e| e.to_str()) {
         Some("atom") => Box::new(AtomExporter),
-        Some("json") => Box::new(JsonExporter {
-            strategy: ExportStrategy::Monolithic,
-        }),
+        Some("json") => Box::new(JsonExporter { strategy }),
         Some("epub") => Box::new(EpubExporter),
-        Some("md") => Box::new(MarkdownExporter {
-            strategy: ExportStrategy::Monolithic,
-        }),
+        Some("md") => Box::new(MarkdownExporter { strategy }),
         _ => Box::new(RssExporter),
+    }
+}
+
+/// Where a group is written: its `output` (relative to the app's `output`)
+/// for a single file, or that path without its extension as the directory of
+/// a split export (`notes/tech.md` → `notes/tech/`).
+fn group_destination(output: &Path, strategy: ExportStrategy) -> PathBuf {
+    if strategy.is_single_file() {
+        output.to_path_buf()
+    } else {
+        output.with_extension("")
     }
 }
 
@@ -477,20 +485,18 @@ fn run_group_exports(app: &App, storage: &Storage) -> Result<(), FrustError> {
         if load_failed {
             failed_groups += 1;
         }
-        articles.sort_unstable_by_key(|a| Reverse(a.timestamp));
+        // The id breaks ties so the order, and so the file names of a split
+        // export, do not change from one run to the next.
+        articles.sort_unstable_by_key(|a| (Reverse(a.timestamp), a.id));
 
         if articles.is_empty() {
             tracing::debug!("Group '{}' has no articles, skipping export", group.slug);
             continue;
         }
 
-        let dest = if Path::new(&group.output).is_absolute() {
-            PathBuf::from(&group.output)
-        } else {
-            Path::new(&app.output).join(&group.output)
-        };
-
-        let exporter = select_exporter(&dest);
+        let output = Path::new(&app.output).join(&group.output);
+        let exporter = select_exporter(&output, group.strategy);
+        let dest = group_destination(&output, group.strategy);
         let link = group_link(app, group);
         let enrichments = build_enrichment_map(group);
         let job = ExportJob {
@@ -528,11 +534,11 @@ fn run_group_exports(app: &App, storage: &Storage) -> Result<(), FrustError> {
 mod tests {
     use super::{
         FeedResult, RunContext, append_within_cap, checked_state, conditional_headers, fetch_feed,
-        fetched_state, parse_and_convert, persist_results, run_group_exports, unique_feeds,
-        with_deadline,
+        fetched_state, group_destination, parse_and_convert, persist_results, run_group_exports,
+        unique_feeds, with_deadline,
     };
     use crate::error::FrustError;
-    use crate::model::{App, Article, FeedState, Group};
+    use crate::model::{App, Article, ExportStrategy, FeedState, Group};
     use crate::processing::safe_http::test_server::{http_response, spawn_server_with_head};
     use crate::storage::{Storage, test_support::FailingBackend};
     use redb::{Database, backends::InMemoryBackend};
@@ -719,6 +725,89 @@ mod tests {
         let atom = std::fs::read_to_string(dir.path().join("a.atom")).unwrap();
         assert!(atom.contains("<title>Group A</title>"), "{atom}");
         assert!(atom.contains("https://example.com/a.atom"), "{atom}");
+    }
+
+    /// Names of the files in `dir`, sorted.
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn app_with_strategy(
+        output_dir: &std::path::Path,
+        output: &str,
+        strategy: ExportStrategy,
+    ) -> App {
+        let mut app = app_with_groups(output_dir, &[("a", output, 1)]);
+        for group in app.groups.values_mut() {
+            group.strategy = strategy;
+        }
+        app
+    }
+
+    #[test]
+    fn test_group_destination_strips_extension_for_split_exports() {
+        let output = std::path::Path::new("/srv/notes/tech.md");
+        assert_eq!(
+            group_destination(output, ExportStrategy::Monolithic),
+            output
+        );
+        assert_eq!(
+            group_destination(output, ExportStrategy::Individual),
+            std::path::Path::new("/srv/notes/tech")
+        );
+        assert_eq!(
+            group_destination(output, ExportStrategy::Daily),
+            std::path::Path::new("/srv/notes/tech")
+        );
+    }
+
+    #[test]
+    fn test_run_group_exports_individual_writes_one_file_per_article() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_strategy(dir.path(), "notes/a.md", ExportStrategy::Individual);
+        let storage = Storage::from_databases(in_memory_db(), in_memory_db());
+        storage
+            .upsert_articles(vec![make_article(10, 1), make_article(20, 1)])
+            .unwrap();
+
+        run_group_exports(&app, &storage).unwrap();
+
+        let notes = dir.path().join("notes");
+        assert!(!notes.join("a.md").exists(), "no monolithic file");
+        assert_eq!(file_names(&notes.join("a")).len(), 2);
+    }
+
+    #[test]
+    fn test_run_group_exports_daily_writes_one_file_per_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_strategy(dir.path(), "a.json", ExportStrategy::Daily);
+        let storage = Storage::from_databases(in_memory_db(), in_memory_db());
+        storage
+            .upsert_articles(vec![make_article(10, 1), make_article(20, 1)])
+            .unwrap();
+
+        run_group_exports(&app, &storage).unwrap();
+
+        let days = file_names(&dir.path().join("a"));
+        assert_eq!(days.len(), 1, "{days:?}");
+        assert!(days[0].ends_with(".json"), "{days:?}");
+    }
+
+    #[test]
+    fn test_run_group_exports_monolithic_md_stays_a_single_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_strategy(dir.path(), "a.md", ExportStrategy::Monolithic);
+        let storage = Storage::from_databases(in_memory_db(), in_memory_db());
+        storage.upsert_articles(vec![make_article(10, 1)]).unwrap();
+
+        run_group_exports(&app, &storage).unwrap();
+
+        assert!(dir.path().join("a.md").is_file());
     }
 
     // ---- RunContext ----
